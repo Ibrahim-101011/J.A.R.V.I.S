@@ -1,8 +1,10 @@
 import ctypes
+import os
+import sqlite3
 import subprocess
-import tempfile
 import webbrowser
 from ctypes import cast, POINTER
+from pathlib import Path
 import cv2
 import mss
 import psutil
@@ -12,7 +14,104 @@ from comtypes import CLSCTX_ALL
 from PIL import Image
 from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
 
-# Safe allowlist of Windows applications to open
+# ---------------- Memory Database (SQLite) ----------------
+DB_PATH = Path(__file__).parent / "jarvis_memory.db"
+
+def _init_memory_db():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memory (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+_init_memory_db()
+
+def remember_fact(key: str, value: str) -> str:
+    """Saves or updates a personal fact, reminder, or note in persistent long-term memory."""
+    clean_key = key.strip().lower()
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT INTO memory (key, value, updated_at)
+            VALUES (?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=CURRENT_TIMESTAMP
+            """,
+            (clean_key, value.strip()),
+        )
+    return f"Saved to memory: '{clean_key}' = '{value.strip()}'."
+
+def recall_facts(query: str = "") -> str:
+    """Recalls saved facts from long-term memory. Pass a keyword to filter, or leave empty to list all."""
+    with sqlite3.connect(DB_PATH) as conn:
+        if query.strip():
+            like_q = f"%{query.strip().lower()}%"
+            rows = conn.execute(
+                "SELECT key, value FROM memory WHERE key LIKE ? OR LOWER(value) LIKE ? ORDER BY updated_at DESC",
+                (like_q, like_q),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT key, value FROM memory ORDER BY updated_at DESC").fetchall()
+
+    if not rows:
+        return "No matching memories found."
+    return "Stored memories: " + "; ".join(f"{k}: {v}" for k, v in rows)
+
+def forget_fact(key: str) -> str:
+    """Deletes a specific fact from long-term memory by its key."""
+    clean_key = key.strip().lower()
+    with sqlite3.connect(DB_PATH) as conn:
+        cur = conn.execute("DELETE FROM memory WHERE key = ?", (clean_key,))
+    if cur.rowcount > 0:
+        return f"Forgot memory '{clean_key}'."
+    return f"No memory found with key '{clean_key}'."
+
+# ---------------- Developer Workflow Tools ----------------
+PROJECTS_DIR = Path.home() / "OneDrive" / "Documents" / "Projects"
+
+def open_project_workspace(project_name: str = "") -> str:
+    """Opens VS Code to a project folder inside Documents/Projects (or current J.A.R.V.I.S folder if empty)."""
+    target = PROJECTS_DIR / project_name.strip() if project_name.strip() else Path(__file__).parent
+    if not target.exists():
+        # Fall back to searching by case-insensitive folder name
+        if PROJECTS_DIR.exists():
+            for p in PROJECTS_DIR.iterdir():
+                if p.is_dir() and project_name.strip().lower() in p.name.lower():
+                    target = p
+                    break
+    if not target.exists():
+        return f"Could not find project folder '{project_name}' inside {PROJECTS_DIR}."
+    try:
+        subprocess.Popen(["code", str(target)], shell=True)
+        return f"Opened VS Code workspace at {target.name}."
+    except Exception as e:
+        return f"Failed to open workspace: {str(e)}"
+
+def check_git_status(project_path: str = "") -> str:
+    """Checks the Git branch and status of the current project folder (or a specified path)."""
+    target = Path(project_path.strip()) if project_path.strip() else Path(__file__).parent
+    if not target.exists():
+        return f"Directory '{target}' does not exist."
+    try:
+        result = subprocess.run(
+            ["git", "status", "-sb"],
+            cwd=str(target),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if result.returncode != 0:
+            return f"Git error: {result.stderr.strip() or 'Not a git repository.'}"
+        output = result.stdout.strip()
+        return f"Git status for {target.name}:\n{output[:1000]}"
+    except Exception as e:
+        return f"Could not check git status: {str(e)}"
+
+# ---------------- PC Control Tools ----------------
 APP_MAP = {
     "vscode": "code",
     "chrome": "chrome",
@@ -22,7 +121,6 @@ APP_MAP = {
     "explorer": "explorer.exe",
 }
 
-# Safe allowlist of process names that Jarvis is allowed to close
 CLOSE_APP_MAP = {
     "notepad": "notepad.exe",
     "calculator": "CalculatorApp.exe",
@@ -93,11 +191,7 @@ def set_screen_brightness(level: int) -> str:
 
 def media_control(action: str) -> str:
     """Controls system media playback. Supported actions: play_pause, next, previous."""
-    vk_map = {
-        "play_pause": 0xB3,
-        "next": 0xB0,
-        "previous": 0xB1,
-    }
+    vk_map = {"play_pause": 0xB3, "next": 0xB0, "previous": 0xB1}
     vk_code = vk_map.get(action.lower().strip())
     if not vk_code:
         return "Unsupported media action. Use: play_pause, next, or previous."
@@ -144,8 +238,7 @@ def search_web(query: str) -> str:
     webbrowser.open(url)
     return f"Opened browser search for: {query}"
 
-# --- Vision helpers (called by jarvis.py when you ask about your screen or camera) ---
-
+# ---------------- Vision Helpers ----------------
 def capture_screen() -> Image.Image:
     """Captures the primary monitor and returns it as a PIL Image."""
     with mss.mss() as sct:
@@ -158,18 +251,21 @@ def capture_webcam() -> Image.Image | None:
     cap = cv2.VideoCapture(0)
     if not cap.isOpened():
         return None
-    # Warm up the sensor for a couple frames so exposure settles
     for _ in range(5):
         cap.read()
     ret, frame = cap.read()
     cap.release()
     if not ret:
         return None
-    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    return Image.fromarray(rgb_frame)
+    return Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
 
-# Export all function-calling tools for Gemini
+# Export all tools for Gemini
 ALL_TOOLS = [
+    remember_fact,
+    recall_facts,
+    forget_fact,
+    open_project_workspace,
+    check_git_status,
     open_application,
     close_application,
     set_system_volume,
